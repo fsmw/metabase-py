@@ -10,6 +10,8 @@ from metabase_py.exceptions import (
     PermissionError,
     ValidationError,
 )
+from metabase_py.pagination import PaginatedList, unwrap_paginated_response
+from metabase_py.retry import RetryConfig
 
 __all__ = [
     "__version__",
@@ -20,4 +22,7 @@ __all__ = [
     "NotFoundError",
     "PermissionError",
     "ValidationError",
+    "PaginatedList",
+    "unwrap_paginated_response",
+    "RetryConfig",
 ]

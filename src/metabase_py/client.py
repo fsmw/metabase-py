@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import time
 from typing import TYPE_CHECKING, Any
 
 import httpx
@@ -32,6 +33,9 @@ from metabase_py.exceptions import (
 
 if TYPE_CHECKING:
     from httpx import Response
+
+
+DEFAULT_RETRY_STATUS_CODES = (429, 503, 504)
 
 
 class MetabaseClient:
@@ -70,6 +74,7 @@ class MetabaseClient:
         password: str | None = None,
         timeout: float = 30.0,
         max_retries: int = 3,
+        retry_base_delay: float = 1.0,
     ) -> None:
         """Initialize Metabase client.
 
@@ -79,7 +84,8 @@ class MetabaseClient:
             username: Username for session auth
             password: Password for session auth
             timeout: Request timeout in seconds
-            max_retries: Maximum retry attempts
+            max_retries: Maximum retry attempts for rate limit/server errors
+            retry_base_delay: Base delay in seconds for exponential backoff
         """
         self.config = ClientConfig(
             host=host.rstrip("/"),
@@ -95,6 +101,7 @@ class MetabaseClient:
             limits=httpx.Limits(max_keepalive_connections=5, max_connections=10),
         )
         self._auth = AuthManager(self.config)
+        self._retry_base_delay = retry_base_delay
 
         self.actions = ActionAPI(self)
         self.dashboards = DashboardAPI(self)
@@ -176,6 +183,51 @@ class MetabaseClient:
             status_code=status,
         )
 
+    def _request_with_retry(
+        self,
+        method: str,
+        url: str,
+        headers: dict[str, str],
+        retry_count: int = 0,
+        **kwargs: Any,
+    ) -> Any:
+        """Make HTTP request with retry on transient errors.
+
+        Args:
+            method: HTTP method (GET, POST, etc.)
+            url: Full URL
+            headers: Request headers
+            retry_count: Current retry attempt
+            **kwargs: Additional arguments for httpx request
+
+        Returns:
+            Parsed JSON response
+
+        Raises:
+            RateLimitError: After max retries on 429
+            ServerError: After max retries on 5xx
+        """
+        if method == "GET":
+            response = self._http_client.get(url, headers=headers, **kwargs)
+        elif method == "POST":
+            response = self._http_client.post(url, headers=headers, **kwargs)
+        elif method == "PUT":
+            response = self._http_client.put(url, headers=headers, **kwargs)
+        elif method == "DELETE":
+            response = self._http_client.delete(url, headers=headers, **kwargs)
+        else:
+            raise ValueError(f"Unsupported HTTP method: {method}")
+
+        if (
+            response.status_code in DEFAULT_RETRY_STATUS_CODES
+            and retry_count < self.config.max_retries
+        ):
+            delay = self._retry_base_delay * (2**retry_count)
+            time.sleep(delay)
+            return self._request_with_retry(method, url, headers, retry_count + 1, **kwargs)
+
+        return self._handle_response(response)
+
     def get(self, endpoint: str, params: dict[str, Any] | None = None) -> Any:
         """Make GET request.
 
@@ -188,9 +240,7 @@ class MetabaseClient:
         """
         url = self._get_url(endpoint)
         headers = self._get_headers()
-
-        response = self._http_client.get(url, headers=headers, params=params)
-        return self._handle_response(response)
+        return self._request_with_retry("GET", url, headers, params=params)
 
     def post(
         self,
@@ -210,9 +260,7 @@ class MetabaseClient:
         """
         url = self._get_url(endpoint)
         headers = self._get_headers()
-
-        response = self._http_client.post(url, headers=headers, json=json, params=params)
-        return self._handle_response(response)
+        return self._request_with_retry("POST", url, headers, json=json, params=params)
 
     def put(
         self,
@@ -232,9 +280,7 @@ class MetabaseClient:
         """
         url = self._get_url(endpoint)
         headers = self._get_headers()
-
-        response = self._http_client.put(url, headers=headers, json=json, params=params)
-        return self._handle_response(response)
+        return self._request_with_retry("PUT", url, headers, json=json, params=params)
 
     def delete(self, endpoint: str, params: dict[str, Any] | None = None) -> Any:
         """Make DELETE request.
@@ -248,9 +294,7 @@ class MetabaseClient:
         """
         url = self._get_url(endpoint)
         headers = self._get_headers()
-
-        response = self._http_client.delete(url, headers=headers, params=params)
-        return self._handle_response(response)
+        return self._request_with_retry("DELETE", url, headers, params=params)
 
     def login(self) -> str:
         """Log in with username/password (session auth only).
@@ -318,6 +362,7 @@ class AsyncMetabaseClient:
         password: str | None = None,
         timeout: float = 30.0,
         max_retries: int = 3,
+        retry_base_delay: float = 1.0,
     ) -> None:
         """Initialize async Metabase client."""
         self.config = ClientConfig(
@@ -334,6 +379,7 @@ class AsyncMetabaseClient:
             limits=httpx.Limits(max_keepalive_connections=5, max_connections=10),
         )
         self._auth = AuthManager(self.config)
+        self._retry_base_delay = retry_base_delay
 
         self.actions = AsyncActionAPI(self)
         self.dashboards = AsyncDashboardAPI(self)
@@ -397,11 +443,42 @@ class AsyncMetabaseClient:
 
         raise MetabaseError(message=f"Unexpected error: {response.text}", status_code=status)
 
+    async def _request_with_retry(
+        self,
+        method: str,
+        url: str,
+        headers: dict[str, str],
+        retry_count: int = 0,
+        **kwargs: Any,
+    ) -> Any:
+        """Make async HTTP request with retry on transient errors."""
+        import asyncio
+
+        if method == "GET":
+            response = await self._http_client.get(url, headers=headers, **kwargs)
+        elif method == "POST":
+            response = await self._http_client.post(url, headers=headers, **kwargs)
+        elif method == "PUT":
+            response = await self._http_client.put(url, headers=headers, **kwargs)
+        elif method == "DELETE":
+            response = await self._http_client.delete(url, headers=headers, **kwargs)
+        else:
+            raise ValueError(f"Unsupported HTTP method: {method}")
+
+        if (
+            response.status_code in DEFAULT_RETRY_STATUS_CODES
+            and retry_count < self.config.max_retries
+        ):
+            delay = self._retry_base_delay * (2**retry_count)
+            await asyncio.sleep(delay)
+            return await self._request_with_retry(method, url, headers, retry_count + 1, **kwargs)
+
+        return await self._handle_response(response)
+
     async def get(self, endpoint: str, params: dict[str, Any] | None = None) -> Any:
         url = self._get_url(endpoint)
         headers = self._get_headers()
-        response = await self._http_client.get(url, headers=headers, params=params)
-        return await self._handle_response(response)
+        return await self._request_with_retry("GET", url, headers, params=params)
 
     async def post(
         self,
@@ -411,8 +488,7 @@ class AsyncMetabaseClient:
     ) -> Any:
         url = self._get_url(endpoint)
         headers = self._get_headers()
-        response = await self._http_client.post(url, headers=headers, json=json, params=params)
-        return await self._handle_response(response)
+        return await self._request_with_retry("POST", url, headers, json=json, params=params)
 
     async def put(
         self,
@@ -422,14 +498,12 @@ class AsyncMetabaseClient:
     ) -> Any:
         url = self._get_url(endpoint)
         headers = self._get_headers()
-        response = await self._http_client.put(url, headers=headers, json=json, params=params)
-        return await self._handle_response(response)
+        return await self._request_with_retry("PUT", url, headers, json=json, params=params)
 
     async def delete(self, endpoint: str, params: dict[str, Any] | None = None) -> Any:
         url = self._get_url(endpoint)
         headers = self._get_headers()
-        response = await self._http_client.delete(url, headers=headers, params=params)
-        return await self._handle_response(response)
+        return await self._request_with_retry("DELETE", url, headers, params=params)
 
     async def login(self) -> str:
         """Log in with username/password."""

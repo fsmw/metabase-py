@@ -66,6 +66,14 @@ class UserAPI:
         """
         return self._client.get(f"{API_ENDPOINT}/current")
 
+    def me(self) -> dict[str, Any]:
+        """Get current user (alias for get_current).
+
+        Returns:
+            Current user dictionary
+        """
+        return self.get_current()
+
     def create(
         self,
         email: str,
@@ -181,6 +189,10 @@ class AsyncUserAPI:
     async def get_current(self) -> dict[str, Any]:
         """Get current user."""
         return await self._client.get(f"{API_ENDPOINT}/current")
+
+    async def me(self) -> dict[str, Any]:
+        """Get current user (alias for get_current)."""
+        return await self.get_current()
 
     async def create(
         self,
